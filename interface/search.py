@@ -61,19 +61,34 @@ def search_tickets(
         ),
         "cookie": _cookies_to_header(active_cookies),
     }
-    response = requests.get(
+    http_response = requests.get(
         "https://show.bilibili.com/api/ticket/search/list?{0}".format(params),
         headers=headers,
         timeout=10,
-    ).json()
+    )
+    http_response.raise_for_status()
+    try:
+        response = http_response.json()
+    except requests.exceptions.JSONDecodeError as exc:
+        raise RuntimeError("搜索接口未返回有效的 JSON") from exc
+    if not isinstance(response, dict):
+        raise RuntimeError("搜索接口响应格式已变化，预期 JSON 对象")
     errno = response.get("errno", response.get("code"))
+    if type(errno) is not int:
+        raise RuntimeError("搜索接口响应格式已变化，预期整数业务状态码 errno 或 code")
     if errno != 0:
         raise RuntimeError(
             response.get("msg", response.get("message", "failed to search tickets"))
         )
 
-    data = response.get("data") or {}
-    results = data.get("result") or []
+    data = response.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError("搜索接口响应格式已变化，data 应为对象")
+    results = data.get("result")
+    if not isinstance(results, list):
+        raise RuntimeError("搜索接口响应格式已变化，data.result 应为列表")
+    if not all(isinstance(item, dict) for item in results):
+        raise RuntimeError("搜索接口响应格式已变化，data.result 列表项应为对象")
     return {
         "ok": True,
         "keyword": keyword.strip(),

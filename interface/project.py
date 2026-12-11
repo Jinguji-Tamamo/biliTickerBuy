@@ -15,6 +15,44 @@ NEW_PROJECT_DETAIL_PAGE_URL = (
 OLD_PROJECT_DETAIL_URL = "https://show.bilibili.com/api/ticket/project/getV2"
 
 
+class ProjectDetailError(RuntimeError):
+    """Both detail APIs failed. Diagnostics never include request or response text."""
+
+    def __init__(self, attempts: dict[str, str]):
+        self.diagnostics = {"source": None, "attempts": attempts}
+        super().__init__(
+            "failed to fetch project detail from new and old APIs: "
+            f"new={attempts['new']}; old={attempts['old']}"
+        )
+
+
+class _ProjectAPIError(Exception):
+    pass
+
+
+def _attempt_error(exc: Exception) -> str:
+    if isinstance(exc, _ProjectAPIError):
+        return "api_error"
+    if isinstance(exc, ValueError):
+        return "invalid_response"
+    return "request_error"
+
+
+def _validate_project_fields(
+    raw_id: Any, name: Any, screens: Any, project_id: int
+) -> None:
+    if (
+        isinstance(raw_id, bool)
+        or not isinstance(raw_id, (str, int))
+        or _coerce_int(raw_id, default=-1) != _coerce_int(project_id)
+        or not isinstance(name, str)
+        or not name.strip()
+        or not isinstance(screens, list)
+        or any(not isinstance(screen, dict) for screen in screens)
+    ):
+        raise ValueError("invalid project id, name or screen list")
+
+
 def _normalize_link_sale_start(ticket, screen):
     """Link-goods uses Java Date strings; screen timestamps are Beijing time."""
     value = ticket.get("sale_start")
@@ -203,13 +241,13 @@ def _normalize_sales_dates(raw_dates: Any) -> list[dict[str, Any]]:
 def _normalize_new_project_payload(
     new_payload: dict[str, Any], project_id: int
 ) -> dict[str, Any]:
-    normalized_project_id = _coerce_int(
-        _first_value(new_payload, "projectId", "itemsId", default=project_id),
-        default=project_id,
-    )
+    raw_id = _first_value(new_payload, "projectId", "itemsId")
+    name = _first_value(new_payload, "projectName", "project_name")
     raw_screens = _first_value(new_payload, "screenList", "screen_list")
-    if not isinstance(raw_screens, list) or not raw_screens:
-        raise RuntimeError("new project response missing screenList")
+    _validate_project_fields(raw_id, name, raw_screens, project_id)
+    if not raw_screens:
+        raise ValueError("new project response has no screens")
+    normalized_project_id = int(raw_id)
 
     screens = [
         _normalize_new_screen(screen, project_id=normalized_project_id)
@@ -243,7 +281,7 @@ def _normalize_new_project_payload(
 
     return {
         "id": normalized_project_id,
-        "name": _first_value(new_payload, "projectName", "project_name", default=""),
+        "name": name,
         "hotProject": bool(
             _first_value(new_payload, "hotProject", "hot_project", default=False)
         ),
@@ -294,14 +332,20 @@ def _fetch_project_payload_new(*, request: Any, project_id: int) -> dict[str, An
                 else:
                     request_headers[key] = value
 
+    if not isinstance(response, dict):
+        raise ValueError("invalid new project response")
     errno = response.get("code", response.get("errno"))
-    if response.get("success") is False or errno not in (None, 0):
-        raise RuntimeError(
-            response.get("message", response.get("msg", "failed to fetch new project"))
-        )
+    if response.get("success") is False:
+        raise _ProjectAPIError("new project lookup rejected")
+    if errno is not None and type(errno) is not int:
+        raise ValueError("invalid new project status code")
+    if errno is None and response.get("success") is not True:
+        raise ValueError("new project response missing status")
+    if errno not in (None, 0):
+        raise _ProjectAPIError("new project lookup rejected")
     data = response.get("data")
     if not isinstance(data, dict):
-        raise RuntimeError("new project response data is empty")
+        raise ValueError("new project response data is empty")
     return _normalize_new_project_payload(data, project_id)
 
 
@@ -314,31 +358,48 @@ def _fetch_project_payload_old(*, request: Any, project_id: int) -> dict[str, An
             )
         )
     ).json()
+    if not isinstance(response, dict):
+        raise ValueError("invalid old project response")
     errno = response.get("errno", response.get("code"))
+    if type(errno) is not int:
+        raise ValueError("invalid old project status code")
     if errno != 0:
-        raise RuntimeError(
-            response.get("msg", response.get("message", "failed to fetch project"))
-        )
+        raise _ProjectAPIError("old project lookup rejected")
     data = response.get("data")
     if not isinstance(data, dict):
-        raise RuntimeError("old project response data is empty")
+        raise ValueError("old project response data is empty")
+    _validate_project_fields(
+        data.get("id"), data.get("name"), data.get("screen_list"), project_id
+    )
     return data
 
 
 def fetch_project_payload(
     request: Any,
     project_id: int,
+    *,
+    include_diagnostics: bool = False,
 ) -> dict[str, Any]:
+    """Optionally report the winning API and the outcome of each attempted read."""
+    attempts = {"new": "ok", "old": "not_attempted"}
+    source = "new"
     try:
-        return _fetch_project_payload_new(request=request, project_id=project_id)
+        payload = _fetch_project_payload_new(request=request, project_id=project_id)
     except Exception as new_error:
+        attempts["new"] = _attempt_error(new_error)
+        source = "old"
         try:
-            return _fetch_project_payload_old(request=request, project_id=project_id)
+            payload = _fetch_project_payload_old(request=request, project_id=project_id)
         except Exception as old_error:
-            raise RuntimeError(
-                "failed to fetch project detail from new and old APIs: "
-                "new={0}; old={1}".format(new_error, old_error)
-            ) from old_error
+            attempts["old"] = _attempt_error(old_error)
+            raise ProjectDetailError(attempts) from None
+        attempts["old"] = "ok"
+        logging.getLogger(__name__).warning(
+            "活动详情已回退至旧接口，新接口结果为 %s", attempts["new"]
+        )
+    if include_diagnostics:
+        return {**payload, "diagnostics": {"source": source, "attempts": attempts}}
+    return payload
 
 
 def _build_ticket_option(
@@ -481,10 +542,13 @@ def fetch_project_detail(
     *,
     cookies: list[dict[str, Any]] | dict[str, Any] | None = None,
     cookies_path: str | Path | None = None,
+    include_diagnostics: bool = False,
 ) -> dict[str, Any]:
     request = _make_request(cookies=cookies, cookies_path=cookies_path)
     project_id = _extract_project_id(project_input)
-    payload = fetch_project_payload(request=request, project_id=project_id)
+    payload = fetch_project_payload(
+        request=request, project_id=project_id, include_diagnostics=include_diagnostics
+    )
     payload["project_url"] = (
         "https://show.bilibili.com/platform/detail.html?id={0}".format(payload["id"])
     )

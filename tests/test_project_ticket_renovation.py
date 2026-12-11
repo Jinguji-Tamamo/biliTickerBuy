@@ -1,3 +1,7 @@
+import traceback
+
+import pytest
+
 from interface import common, project
 
 
@@ -179,3 +183,90 @@ def test_new_ticket_renovation_ticket_list_produces_order_option():
         "2026-10-09 19:00 - VIP 票 - ￥128.0 - 未开始 - "
         "【起售时间：2026-08-01 12:00:00】"
     )
+
+
+class _DetailRequest(_FakeRequest):
+    def __init__(self, new_response, old_response=None):
+        super().__init__(new_response)
+        self.old_response = old_response
+        self.old_calls = 0
+
+    def get(self, url):
+        assert url.startswith(project.OLD_PROJECT_DETAIL_URL)
+        self.old_calls += 1
+        if isinstance(self.old_response, Exception):
+            raise self.old_response
+        return _JsonResponse(self.old_response)
+
+
+def test_project_detail_diagnostics_are_opt_in_and_do_not_query_unused_api(monkeypatch):
+    request = _DetailRequest(_ticket_renovation_payload())
+    monkeypatch.setattr(project, "_make_request", lambda **kwargs: request)
+    regular = project.fetch_project_detail(1003217)
+    diagnosed = project.fetch_project_detail(1003217, include_diagnostics=True)
+    assert diagnosed.pop("diagnostics") == {
+        "source": "new",
+        "attempts": {"new": "ok", "old": "not_attempted"},
+    }
+    assert regular == diagnosed
+    assert "diagnostics" not in regular
+    assert len(request.post_calls) == 2 and request.old_calls == 0
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("projectId", 9999), ("projectName", None), ("screenList", [None])],
+)
+def test_invalid_new_project_reports_old_fallback(field, value, caplog):
+    new = _ticket_renovation_payload()
+    new["data"][field] = value
+    old = {"id": 1003217, "name": "旧活动", "screen_list": []}
+    request = _DetailRequest(new, {"errno": 0, "data": old})
+    result = project.fetch_project_payload(request, 1003217, include_diagnostics=True)
+    assert result.pop("diagnostics") == {
+        "source": "old",
+        "attempts": {"new": "invalid_response", "old": "ok"},
+    }
+    assert old == result
+    assert "已回退至旧接口" in caplog.text and "invalid_response" in caplog.text
+    assert len(request.post_calls) == request.old_calls == 1
+
+
+@pytest.mark.parametrize(
+    "old,reason",
+    [
+        ({"errno": 0, "data": {}}, "invalid_response"),
+        ({"errno": 0, "data": {"id": 1003217, "name": "旧活动"}}, "invalid_response"),
+        (OSError("secret-in-query-string"), "request_error"),
+    ],
+)
+def test_both_detail_apis_failed_without_exposing_request_or_response(old, reason):
+    new = {"code": -1, "message": "secret-in-response"}
+    request = _DetailRequest(new, old)
+    with pytest.raises(project.ProjectDetailError) as error:
+        project.fetch_project_payload(request, 1003217)
+    assert error.value.diagnostics == {
+        "source": None,
+        "attempts": {"new": "api_error", "old": reason},
+    }
+    assert "secret-in" not in "".join(traceback.format_exception(error.value))
+    assert len(request.post_calls) == request.old_calls == 1
+
+
+@pytest.mark.parametrize(
+    "status,reason",
+    [
+        ({}, "invalid_response"),
+        ({"code": False}, "invalid_response"),
+        ({"success": False}, "api_error"),
+    ],
+)
+def test_new_detail_requires_valid_business_status(status, reason):
+    body = {"data": _ticket_renovation_payload()["data"], **status}
+    request = _DetailRequest(body, {"errno": False, "data": {}})
+    with pytest.raises(project.ProjectDetailError) as error:
+        project.fetch_project_payload(request, 1003217)
+    assert error.value.diagnostics["attempts"] == {
+        "new": reason,
+        "old": "invalid_response",
+    }

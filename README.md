@@ -32,6 +32,8 @@
 
 请查看完整的 [安装指南](./docs/installation.md)。
 
+维护这个 fork 时，可按[只读接口检查说明](./docs/read-only-api-checks.md)分别验证新旧活动详情接口，或离线运行搜索与详情的回归测试。
+
 ## 👀 使用说明书
 
 前往飞书： https://n1x87b5cqay.feishu.cn/wiki/Eg4xwt3Dbiah02k1WqOcVk2YnMd
